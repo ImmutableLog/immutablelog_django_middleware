@@ -146,10 +146,22 @@ Cada evento enviado ao ImmutableLog segue esta estrutura:
     "event_name": "http.GET.api:users-list",
     "service": "django-service",
     "request_id": "uuid",
-    "env": "production"
+    "env": "production",
+    "environment": "production",
+    "client_ip": "1.2.3.4",
+    "http_method": "GET",
+    "http_status": "200",
+    "http_route": "api/users",
+    "log_level": "info"
   }
 }
 ```
+
+> `env` é mantido por compatibilidade; `environment` é o nome canônico do contrato
+> (`CONTRACT.md` §4.1 do `immutablelog_siem`). `client_ip`, `error_type` e `error_message`
+> só aparecem quando o valor existe (IP resolvido, exceção capturada). `http_route` é a
+> rota-template do framework quando disponível, não o caminho concreto — evita explodir a
+> cardinalidade de `url.path` no Elasticsearch.
 
 > O campo `payload` é uma **string JSON serializada** — não um objeto. Isso garante que o hash SHA-256 seja calculado sobre exatamente o que foi enviado.
 

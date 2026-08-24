@@ -71,6 +71,37 @@ def get_client_ip(request) -> str:
         return x_forwarded_for.split(',')[0].strip()
     return request.META.get('REMOTE_ADDR', 'unknown')
 
+def get_http_route(request) -> str:
+    """Rota do evento para o meta.http_route.
+
+    Prefere a rota-template resolvida pelo Django (ex.: 'api/orders/<int:pk>') ao path
+    concreto (ex.: '/api/orders/42'): o path concreto carrega o ID e explode a
+    cardinalidade do campo no Elasticsearch. Cai no path quando a URL ainda não foi
+    resolvida (ex.: 404 antes do resolver).
+    """
+    rm = getattr(request, "resolver_match", None)
+    route = getattr(rm, "route", None) if rm else None
+    if route:
+        return route if route.startswith("/") else f"/{route}"
+    return request.path
+
+def log_level_from(kind: str) -> str:
+    """Mapeia o kind do middleware para o meta.log_level (ECS log.level).
+
+    error -> error, warning -> warn, e tudo que é sucesso/informativo -> info.
+    """
+    if kind == "error":
+        return "error"
+    if kind == "warning":
+        return "warn"
+    return "info"
+
+def extract_error_info(exc: Exception | None) -> tuple[str | None, str | None]:
+    """Par (classe, mensagem) da exceção, usado tanto no payload.error quanto no meta.error_*."""
+    if exc is None:
+        return None, None
+    return type(exc).__name__, str(exc)
+
 def get_user_context(request) -> dict:
     """Extrai informações do usuário do request"""
     context = {
@@ -163,9 +194,8 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
                 }
                 
                 if exc:
-                    error_details["exception"] = type(exc).__name__
-                    error_details["exception_message"] = str(exc)
-                
+                    error_details["exception"], error_details["exception_message"] = extract_error_info(exc)
+
                 # Adiciona body e hash apenas em erros
                 try:
                     raw_data = getattr(request, "data", None)
@@ -200,13 +230,39 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
                 }
 
             # Construir meta
+            # Além das chaves próprias do middleware, aqui vão as chaves reservadas de
+            # observabilidade do contrato (service, environment, client_ip, http_method,
+            # http_status, http_route, log_level, error_type, error_message). Todas string:
+            # o core só aceita meta como mapa string -> string.
+            env_name = getattr(settings, "IMTBL_ENV", "production")
             meta = {
                 "type": kind,
                 "event_name": event_name,
                 "service": service_name,
                 "request_id": getattr(request, "request_id", None),
-                "env": getattr(settings, "IMTBL_ENV", "production"),
+                # "env" é o nome legado, mantido porque há cliente em produção que pode lê-lo;
+                # "environment" é o nome canônico do contrato. Os dois carregam o mesmo valor.
+                "env": env_name,
+                "environment": env_name,
+                "http_method": request.method,
+                "http_route": get_http_route(request),
+                "log_level": log_level_from(kind),
             }
+
+            # client_ip precisa vir no meta (e não só no payload) para o SIEM promover a
+            # source.ip; "unknown" não é IP, então não vale a pena mandar.
+            client_ip = get_client_ip(request)
+            if client_ip and client_ip != "unknown":
+                meta["client_ip"] = client_ip
+
+            if status_code is not None:
+                meta["http_status"] = str(status_code)
+
+            error_type, error_message = extract_error_info(exc)
+            if error_type:
+                meta["error_type"] = error_type
+            if error_message:
+                meta["error_message"] = error_message[:500]
 
             # Construir evento
             event = {
