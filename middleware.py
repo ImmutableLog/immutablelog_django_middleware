@@ -2,42 +2,130 @@
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import parse_qsl, urlencode
 
 import requests
 from django.conf import settings
+from django.http import RawPostDataException
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
 
 MAX_PAYLOAD_BYTES = 12_000
 
+# Chaves cujo valor nunca vai para o evento (body JSON/form e query string). A comparação
+# usa a chave normalizada — minúscula, sem "-" e "_" —, então "api_key", "API-Key" e
+# "apiKey" casam. Para acrescentar chaves sem editar este arquivo: settings.IMTBL_SENSITIVE_KEYS.
+SENSITIVE_KEYS = {
+    "password", "pwd", "passwd", "pass", "senha",
+    "old_password", "new_password", "current_password", "confirm_password",
+    "token", "access_token", "refresh_token", "id_token", "api_key", "apikey",
+    "secret", "client_secret", "authorization", "auth", "cookie", "session", "sessionid",
+    "credit_card", "card_number", "card", "cvv", "cvc",
+    "pin", "ssn", "cpf", "rg", "otp", "code",
+}
+# Termos de alto risco: casam também como pedaço da chave ("userToken", "senha_atual", "card_cvv").
+SENSITIVE_SUBSTRINGS = ("password", "passwd", "senha", "secret", "token", "apikey", "authorization", "cpf", "cvv", "card")
+REDACTED = "***REDACTED***"
+
+
+def _norm_key(key: str) -> str:
+    return key.lower().replace("-", "").replace("_", "")
+
+
+_SENSITIVE_NORM = frozenset(_norm_key(k) for k in SENSITIVE_KEYS)
+
+
+def is_sensitive_key(key, extra=frozenset()) -> bool:
+    if not isinstance(key, str):
+        return False
+    # Form/query parsers may preserve bracket or dotted notation as a flat key.
+    parts = [key, *re.split(r"[\[\].]+", key)]
+    return any(
+        k in _SENSITIVE_NORM or k in extra or any(term in k for term in SENSITIVE_SUBSTRINGS)
+        for k in (_norm_key(part) for part in parts if part)
+    )
+
+
+def redact(obj, extra=frozenset()):
+    """Substitui, recursivamente, o valor de chaves sensíveis por REDACTED (lista vira lista de REDACTED)."""
+    if isinstance(obj, dict):
+        return {
+            k: (([REDACTED] * len(v) if isinstance(v, list) else REDACTED) if is_sensitive_key(k, extra) else redact(v, extra))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [redact(v, extra) for v in obj]
+    return obj
+
+
+def safe_body(raw_data, content_type: str | None, extra=frozenset()) -> str:
+    """Versão do body que pode ir para o evento: JSON (objeto/lista) ou form-urlencoded com
+    as chaves sensíveis redigidas. Qualquer outro formato — multipart, binário, texto — vira
+    um marcador curto; o conteúdo nunca vai."""
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    if ctype.startswith("multipart/"):
+        return "[omitido: multipart]"
+    try:
+        text = raw_data.decode("utf-8") if isinstance(raw_data, bytes) else str(raw_data)
+    except UnicodeDecodeError:
+        return "[omitido: binário]"
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(redact(parsed, extra), ensure_ascii=False)
+    if ctype == "application/x-www-form-urlencoded":
+        pairs = parse_qsl(text, keep_blank_values=True)
+        return urlencode([(k, REDACTED if is_sensitive_key(k, extra) else v) for k, v in pairs], safe="*@")
+    return "[omitido: não é JSON nem form]"
+
+
+def body_is_safe_to_read(request) -> bool:
+    """Ler request.body acima de DATA_UPLOAD_MAX_MEMORY_SIZE levanta RequestDataTooBig
+    (400 antes da view, sem evento) e, em multipart, carrega o arquivo inteiro em memória.
+    Só lê corpo não-multipart com CONTENT_LENGTH conhecido e dentro do limite."""
+    if request.META.get("CONTENT_TYPE", "").lower().startswith("multipart/"):
+        return False
+    try:
+        content_length = int(request.META.get("CONTENT_LENGTH"))
+    except (TypeError, ValueError):
+        return False
+    max_size = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+    return max_size is None or 0 <= content_length <= max_size
+
 def clamp_payload(payload: dict) -> str:
-    """Garante payload JSON abaixo do limite em bytes."""
+    """Garante payload JSON abaixo do limite em bytes (UTF-8 do JSON, como o core mede)."""
     s = json.dumps(payload, ensure_ascii=False)
     b = s.encode("utf-8")
     if len(b) <= MAX_PAYLOAD_BYTES:
         return s
-    
-    # Se passou do limite, remove campos grandes
+
+    # Se passou do limite, remove o bloco de erro (é nele que fica o request_body)
     payload = dict(payload)
     payload.pop("error", None)
-    payload.pop("request_body", None)
-    
+
     s2 = json.dumps(payload, ensure_ascii=False)
     if len(s2.encode("utf-8")) <= MAX_PAYLOAD_BYTES:
         return s2
-    
-    # Último recurso: payload mínimo
+
+    # Último recurso: payload mínimo, sem context/request/metrics/severity. Cada string
+    # mantida tem teto: o escape JSON usa até 6 bytes por caractere (ex.: \u0000).
     minimal = {
-        "id": payload.get("id"),
+        "id": (payload.get("id") or "")[:128],
         "kind": payload.get("kind"),
         "message": (payload.get("message") or "event")[:500],
-        "timestamp": payload.get("timestamp"),
+        "timestamp": (payload.get("timestamp") or "")[:64],
     }
-    return json.dumps(minimal, ensure_ascii=False)
+    s3 = json.dumps(minimal, ensure_ascii=False)
+    if len(s3.encode("utf-8")) <= MAX_PAYLOAD_BYTES:
+        return s3
+    return json.dumps({"kind": payload.get("kind"), "message": "Event payload exceeded size limit"}, ensure_ascii=False)
 
 
 def hash_body(body: bytes) -> str:
@@ -145,14 +233,24 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
     def process_request(self, request):
         request._imtbl_started_at = time.time()
         request.request_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
-        request.data = request.body
+        try:
+            request.data = request.body if body_is_safe_to_read(request) else None
+        except RawPostDataException:
+            # Outro middleware já consumiu o stream (ex.: leu request.POST de um multipart).
+            request.data = None
 
     def process_response(self, request, response):
-        self._emit(request, response=response, exc=None)
+        # Um evento por requisição: se process_exception já emitiu (com a exceção), não
+        # emite de novo — seria um segundo evento com a mesma Idempotency-Key.
+        if not getattr(request, "_imtbl_emitted", False):
+            self._emit(request, response=response, exc=None)
         response["X-Request-Id"] = getattr(request, "request_id", "")
         return response
 
     def process_exception(self, request, exception):
+        # Emite aqui, e não no process_response, porque com DEBUG_PROPAGATE_EXCEPTIONS
+        # o process_response nunca roda e o evento da exceção se perderia.
+        request._imtbl_emitted = True
         self._emit(request, response=None, exc=exception)
         return None
 
@@ -165,7 +263,8 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
             event_name = getattr(request, "imtbl_event_name", None) or default_event_name(request)
             service_name = getattr(settings, "IMTBL_SERVICE_NAME", "django-service")
             kind = severity_from(status_code, exc)
-            
+            extra_keys = frozenset(_norm_key(k) for k in getattr(settings, "IMTBL_SENSITIVE_KEYS", ()))
+
             # Construir payload rico estruturado
             payload = {
                 "id": str(uuid.uuid4()),
@@ -177,7 +276,7 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
                     "request_id": getattr(request, "request_id", None),
                     "method": request.method,
                     "path": request.path,
-                    "query_params": dict(request.GET) if request.GET else None,
+                    "query_params": redact(dict(request.GET), extra_keys) if request.GET else None,
                 },
                 "metrics": {
                     "latency_ms": latency_ms,
@@ -201,11 +300,8 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
                     raw_data = getattr(request, "data", None)
                     if raw_data:
                         error_details["request_body_hash"] = hash_body(raw_data)
-                        if len(raw_data) < 2000:  # Só incluir body pequeno
-                            if isinstance(raw_data, bytes):
-                                error_details["request_body"] = raw_data.decode("utf-8", errors="replace")
-                            else:
-                                error_details["request_body"] = raw_data
+                        if len(raw_data) < 2000:  # Só incluir body pequeno, e nunca cru
+                            error_details["request_body"] = safe_body(raw_data, request.META.get("CONTENT_TYPE"), extra_keys)
                 except Exception:
                     pass
                 
@@ -291,6 +387,11 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
             url_imtbl = f'{settings.IMTBL_URL}/v1/events'
             res = requests.post(url_imtbl, json=event, headers=app_headers, timeout=5)
             
+            # Status de erro do ImmutableLog: o evento não foi gravado (não há retry).
+            if res.status_code >= 400:
+                logger.warning("ImmutableLog event rejected: status=%s body=%s", res.status_code, (res.text or "")[:300])
+                return
+
             # Log de sucesso
             try:
                 if res.content and "application/json" in (res.headers.get("Content-Type") or ""):
