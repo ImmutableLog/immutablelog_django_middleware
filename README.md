@@ -160,7 +160,7 @@ Cada evento enviado ao ImmutableLog segue esta estrutura:
 
 > `env` é mantido por compatibilidade; `environment` é o nome canônico do contrato
 > (`CONTRACT.md` §4.1 do `immutablelog_siem`). `client_ip`, `error_type` e `error_message`
-> só aparecem quando o valor existe (IP resolvido, exceção capturada). `http_route` é a
+> só aparecem quando o valor existe (IP válido, exceção capturada). `http_route` é a
 > rota-template do framework quando disponível, não o caminho concreto — evita explodir a
 > cardinalidade de `url.path` no Elasticsearch.
 
@@ -210,7 +210,8 @@ Na query, um parâmetro sensível repetido vira uma lista de `***REDACTED***` (e
 ## Limitações conhecidas
 
 - **Redação só por nome de chave:** segredo numa chave fora da lista (ou dentro de um texto livre num campo comum) sai como veio. `error.exception_message`, `meta.error_message`, o path e o `user_agent` não passam por redação.
-- **`client_ip` pode ser forjado:** vem do primeiro item do header `X-Forwarded-For`, sem verificar se a requisição passou por um proxy confiável. Sem esse header, usa `REMOTE_ADDR`. Quem chama a API pode escrever o IP que quiser.
+- **`client_ip` pode ser forjado:** vem do primeiro item do header `X-Forwarded-For`, sem verificar se a requisição passou por um proxy confiável. Sem esse header, ou se o primeiro item não for um IP válido, usa `REMOTE_ADDR`. Quem chama a API pode escrever o IP que quiser.
+- **`client_ip` é sempre um IP puro, ou não vem:** a porta e os colchetes saem (`203.0.113.7:4711` vira `203.0.113.7`, `[2001:db8::1]:8080` vira `2001:db8::1`) e o valor é validado com `ipaddress`, sem DNS (`localhost` não passa). Sem nenhum IP válido, `client_ip` fica de fora do `meta` e `ip` fica de fora do `context` do payload. Nunca sai `"unknown"`.
 - **`Idempotency-Key` controlada pelo cliente:** a chave é `{event_name}-{X-Request-Id}`, e o `X-Request-Id` é o que o cliente mandou (só é gerado quando falta). Duas requisições com o mesmo `X-Request-Id` na mesma view geram a mesma chave, e o ImmutableLog responde `duplicate` sem gravar a segunda.
 - **Envio síncrono, sem retry:** o `POST` ao ImmutableLog roda dentro da requisição, com `timeout=5`. Se falhar por rede ou timeout, não há nova tentativa nem fila: o evento se perde e só fica um `warning` no log. Se o ImmutableLog responder com status de erro (ex.: 401), o middleware registra um `warning` com o status e o começo da resposta, e também não tenta de novo: o evento se perde.
 - **Exceção sempre registrada como 500:** o evento de exceção sai do `process_exception`, antes de o Django montar a resposta, e leva `http_status` 500 mesmo quando a exceção vira outra resposta — por exemplo, `Http404` levantado na view vira 404 para o cliente e 500 no evento, com `error_type: Http404`.

@@ -1,5 +1,6 @@
 # flake8: noqa: E501
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -152,12 +153,48 @@ def get_severity_level(kind: str, status_code: int | None) -> str:
         return "medium"
     return "low"
 
-def get_client_ip(request) -> str:
-    """Extrai o IP real do cliente considerando proxies"""
+def bare_ip(value) -> str | None:
+    """IP puro de `value`, ou None se não for um IP válido.
+
+    Faz strip, tira a porta ("10.0.0.1:8080", "[2001:db8::1]:8080") e os colchetes
+    ("[2001:db8::1]") e valida com ipaddress, sem DNS ("localhost" não passa). A
+    plataforma só promove a source.ip um IP sem porta e descarta o resto em silêncio.
+    """
+    if not isinstance(value, str):
+        return None
+    v = value.strip()
+    if v.startswith("["):
+        end = v.find("]")
+        if end == -1:
+            return None
+        rest = v[end + 1:]
+        if rest and not rest.startswith(":"):
+            return None
+        v = v[1:end]
+    elif v.count(":") == 1:
+        v = v.split(":", 1)[0]
+    # Zona IPv6 ("fe80::1%eth0") passa no ipaddress, mas não no parser da plataforma.
+    if not v or "%" in v:
+        return None
+    try:
+        ipaddress.ip_address(v)
+    except ValueError:
+        return None
+    return v
+
+def get_client_ip(request) -> str | None:
+    """IP do cliente: 1º item do X-Forwarded-For, senão REMOTE_ADDR.
+
+    Candidato que não é IP válido é pulado. Nenhum válido: None (e client_ip fica
+    de fora do evento). O X-Forwarded-For só é confiável atrás de um proxy que o
+    sobrescreve; sem isso, quem chama escreve o IP que quiser.
+    """
     x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
     if x_forwarded_for:
-        return x_forwarded_for.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR', 'unknown')
+        ip = bare_ip(x_forwarded_for.split(',')[0])
+        if ip:
+            return ip
+    return bare_ip(request.META.get('REMOTE_ADDR'))
 
 def get_http_route(request) -> str:
     """Rota do evento para o meta.http_route.
@@ -193,9 +230,11 @@ def extract_error_info(exc: Exception | None) -> tuple[str | None, str | None]:
 def get_user_context(request) -> dict:
     """Extrai informações do usuário do request"""
     context = {
-        "ip": get_client_ip(request),
         "user_agent": request.META.get('HTTP_USER_AGENT', 'unknown'),
     }
+    client_ip = get_client_ip(request)
+    if client_ip:
+        context["ip"] = client_ip
     
     # Adiciona dados do usuário autenticado se existir
     if hasattr(request, 'user') and request.user.is_authenticated:
@@ -346,9 +385,9 @@ class ImmutableLogAuditMiddleware(MiddlewareMixin):
             }
 
             # client_ip precisa vir no meta (e não só no payload) para o SIEM promover a
-            # source.ip; "unknown" não é IP, então não vale a pena mandar.
+            # source.ip. Sem IP válido, a chave fica de fora (nunca "unknown").
             client_ip = get_client_ip(request)
-            if client_ip and client_ip != "unknown":
+            if client_ip:
                 meta["client_ip"] = client_ip
 
             if status_code is not None:
